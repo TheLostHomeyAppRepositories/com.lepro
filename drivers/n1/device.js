@@ -21,24 +21,26 @@ const Homey = require('homey');
  *   d3/d4 = bright_value / temp_value — reported by the firmware but not
  *           usable (no white LEDs), so they are ignored here.
  *   d50 = neon_effect          RGBIC DIY effect string (native-encoded, not used here)
- *   d52 = neon_bright          RGBIC effect brightness (not used for solid modes)
+ *   d52 = neon_bright          RGBIC effect brightness
  *
  * The Android app queries the N1 with: online, d1, d2, d3, d4, d5, d50, d52
  * (MqttConnectionPool), and sets solid color via
  * AIotUtils.colourValue() -> DpColourValue(d2=1, d5).
  *
- * So from Homey the N1 is driven like the bulb's color mode only:
+ * From Homey, the N1 uses:
  *   on/off  -> d1
- *   dim     -> d5 val component (V in HSV)
+ *   dim     -> d5 val component in color mode; d52 in scene mode
  *   color   -> d5 (with d2 = 1)
  **/
 const DP_CODES = {
   ON_OFF: 'd1',
   WORK_MODE: 'd2',
   COLOR_HSV: 'd5',
+  EFFECT_BRIGHTNESS: 'd52',
 };
 
 const WORK_MODE_COLOR = 1;
+const WORK_MODE_SCENE = 2;
 
 function encodeHsv(hue, sat, val) {
   const h = clamp(hue, 0, 360).toString(16).padStart(4, '0');
@@ -72,6 +74,7 @@ module.exports = class LeproDevice extends Homey.Device {
       hue: 0,
       sat: 1000,
       val: 1000,
+      workMode: WORK_MODE_COLOR,
     };
 
     this._onMessage = this._onMessage.bind(this);
@@ -123,9 +126,16 @@ module.exports = class LeproDevice extends Homey.Device {
   }
 
   async _setDim(value) {
-    // The N1 has no white channel, so brightness always lives in the
-    // value component of the d5 HSV color, exactly like a bulb in color mode.
-    this._state.val = clamp(value * 1000, 0, 1000);
+    const brightness = clamp(value * 1000, 0, 1000);
+    if (this._state.workMode === WORK_MODE_SCENE) {
+      this.homey.app.publishSet(this.deviceId, {
+        [DP_CODES.EFFECT_BRIGHTNESS]: brightness,
+      });
+      return;
+    }
+
+    // The N1 has no white channel, so solid-color brightness lives in d5.
+    this._state.val = brightness;
     await this._publishColorMode();
   }
 
@@ -165,11 +175,22 @@ module.exports = class LeproDevice extends Homey.Device {
     const dp = payload && payload.d ? payload.d : payload;
     if (!dp || typeof dp !== 'object') return;
 
+    if (DP_CODES.WORK_MODE in dp) {
+      this._state.workMode = Number(dp[DP_CODES.WORK_MODE]);
+    }
+
     if (DP_CODES.ON_OFF in dp && this.hasCapability('onoff')) {
       this.setCapabilityValue('onoff', !!dp[DP_CODES.ON_OFF]).catch((err) => this.error(err));
     }
 
     // d4 (temp_value) is deliberately ignored: the N1 has no white channel.
+
+    if (DP_CODES.EFFECT_BRIGHTNESS in dp
+      && this._state.workMode === WORK_MODE_SCENE
+      && this.hasCapability('dim')) {
+      this.setCapabilityValue('dim', Number(dp[DP_CODES.EFFECT_BRIGHTNESS]) / 1000)
+        .catch((err) => this.error(err));
+    }
 
     if (DP_CODES.COLOR_HSV in dp) {
       const { hue, sat, val } = decodeHsv(dp[DP_CODES.COLOR_HSV]);
@@ -186,7 +207,7 @@ module.exports = class LeproDevice extends Homey.Device {
       // color mode (d2 = 1); in scene/music modes (d2 = 2/3) the brightness
       // reported in d5 does not reflect the DIY effect brightness (d52).
       if (this.hasCapability('dim')
-        && (!(DP_CODES.WORK_MODE in dp) || Number(dp[DP_CODES.WORK_MODE]) === WORK_MODE_COLOR)) {
+        && this._state.workMode === WORK_MODE_COLOR) {
         this.setCapabilityValue('dim', val / 1000).catch((err) => this.error(err));
       }
     }
